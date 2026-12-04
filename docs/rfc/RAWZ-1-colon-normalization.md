@@ -1,6 +1,6 @@
 # RAWZ-1: Colon normalization rewrites legal entry names
 
-Status: draft
+Status: implemented
 
 ## Summary
 
@@ -8,7 +8,7 @@ Status: draft
 
 ## Motivation
 
-`normalize_alloc` does `split(':').next_back()`. A conformant `ZipArchiveWriter::new_file` uses that path. `notes:draft.txt` and `draft.txt` become the same stored name, so a later entry replaces the earlier one on extract. This fork supports macOS and Linux, where `:` is a legal filename character, and does not support Windows.
+Before the fix, `normalize_alloc` did `split(':').next_back()`. A conformant `ZipArchiveWriter::new_file` uses that path. `notes:draft.txt` and `draft.txt` become the same stored name, so a later entry replaces the earlier one on extract. This fork supports macOS and Linux, where `:` is a legal filename character, and does not support Windows.
 
 `EntryPath::verbatim` already writes the original bytes. The default `&str` conversion does not.
 
@@ -29,4 +29,4 @@ The drive-letter cases in `src/path.rs` keep today's results. `notes:draft.txt` 
 
 ## Decision
 
-Pending.
+Implemented as designed in `normalize_alloc` (`src/path.rs`) by commit 2011c02, covered by `path::tests::test_zip_path_normalized`. The open question above is not decided.

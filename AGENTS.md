@@ -6,10 +6,10 @@ Low-level Zip reader and writer. No runtime dependencies. `forbid(unsafe_code)`.
 
 `make clean` removes this checkout’s build output in `./target`. It refuses symlinks and ordinary files at those paths.
 
-- `cargo test --all` runs the library, integration, and doc tests.
+- `make test` (`cargo test --all-features`, as CI runs it) runs the library, integration, and doc tests. `make lint` runs clippy with warnings denied.
 - `cargo build --no-default-features --target x86_64-unknown-none` builds the core tier. Add `--features alloc` for the alloc tier.
 
-`rust-toolchain.toml` pins `nightly-2026-09-15`. The MSRV in `Cargo.toml` is 1.85. Do not use nightly-only syntax.
+`rust-toolchain.toml` pins `nightly-2026-11-09`. The MSRV in `Cargo.toml` is 1.85. Do not use nightly-only syntax.
 
 ## Invariants
 
@@ -24,6 +24,6 @@ Low-level Zip reader and writer. No runtime dependencies. `forbid(unsafe_code)`.
 - `docs/02-performance.md` is `crate::guide::performance`.
 - `docs/03-validation.md` is `crate::guide::validation`.
 - `docs/04-encryption.md` is `crate::guide::encryption`.
-- `TODO.md` lists open work. `docs/rfc/RAWZ-1-colon-normalization.md` is the open decision for colon normalization.
+- `TODO.md` is the backlog; it holds only the completed RAWZ-1 record. `docs/rfc/RAWZ-1-colon-normalization.md` is the implemented design for colon normalization.
 
 `README.md` is generated from the crate-level docs in `src/lib.rs`.
