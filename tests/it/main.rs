@@ -22,6 +22,7 @@ mod modification_time_tests;
 mod permission_tests;
 mod truncation_tests;
 mod utf8_tests;
+mod writer_options_tests;
 mod zip64_tests;
 
 macro_rules! zip_test_case {

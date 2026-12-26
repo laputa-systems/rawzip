@@ -577,6 +577,12 @@ impl<'a> ZipLocalFileHeader<'a> {
         self.fixed.compression_method
     }
 
+    /// Returns the "version needed to extract" field from the local file header.
+    #[inline]
+    pub fn version_needed(&self) -> u16 {
+        self.fixed.version_needed
+    }
+
     /// Returns the last modification date and time declared in the local file header.
     ///
     /// Extended timestamps in the local header's extra fields are preferred
@@ -1368,6 +1374,13 @@ println!("Safe path: {}", safe_path.as_ref());
         VersionMadeBy::from_raw(self.version_made_by)
     }
 
+    /// Returns the "version needed to extract" field stored in the central
+    /// directory record.
+    #[inline]
+    pub fn version_needed(&self) -> u16 {
+        self.version_needed
+    }
+
     /// Returns the raw external file attributes stored in the central directory.
     ///
     /// Consider if [`mode`](Self::mode) is a better alternative than accessing
@@ -1375,6 +1388,12 @@ println!("Safe path: {}", safe_path.as_ref());
     #[inline]
     pub fn external_attributes(&self) -> u32 {
         self.external_file_attrs
+    }
+
+    /// Returns the raw internal file attributes stored in the central directory.
+    #[inline]
+    pub fn internal_attributes(&self) -> u16 {
+        self.internal_file_attrs
     }
 
     /// The declared CRC32 checksum of the uncompressed data.

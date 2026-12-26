@@ -1,3 +1,16 @@
+## v0.6.0 - December 26th, 2026
+
+Writer and reader additions for callers that must reproduce Git's archive serialization:
+
+- `ZipFileBuilder::known_entry` writes an entry whose CRC32 and sizes are known before the local file header. The local header carries the actual CRC32 and sizes with the data descriptor flag clear, and no trailing data descriptor is written. `ZipEntryWriter::finish` validates the compressed byte count written and the supplied CRC32 and uncompressed size. When the compressed or uncompressed size is at least `0xFFFFFFFF`, the local header stores size sentinels and a local ZIP64 extra field with both 64-bit sizes (uncompressed, then compressed).
+- Raw header overrides on file and directory builders: `internal_attributes`, `external_attributes`, `version_made_by`, and `version_needed`.
+- Explicit timestamps: `dos_datetime` sets the MS-DOS timestamp in both headers, and `auto_extended_timestamp(false)` disables the automatic 0x5455 Extended Timestamp extra field. By default `last_modified` now writes the Extended Timestamp to both the local and central headers (previously central only).
+- `DosDateTime::from_components` constructs an MS-DOS timestamp from wall-clock components, and `DosDateTime` converts from any `ZipDateTime` timezone.
+- The ZIP64 end of central directory record's "version made by" is the maximum effective "version made by" across entries, or 0 for an empty archive (previously 45).
+- Reader getters: `ZipFileHeaderRecord::version_needed`, `ZipFileHeaderRecord::internal_attributes`, and `ZipLocalFileHeader::version_needed`.
+
+ZIP64 thresholds remain inclusive (`>=`): the writer switches to ZIP64 at `0xFFFF` entries and `0xFFFFFFFF` sizes or offsets, while Git's classic records clamp at strict `>`. Both agree for the boundary cases exercised by Git's archive tests. The central directory ZIP64 extra field carries only fields at or above the threshold, ordered uncompressed size, compressed size, then local header offset.
+
 ## v0.5.2 - October 4th, 2026
 
 Fix central directory iteration that did not end after a parse error. The slice `Iterator` and the reader `next_entry` returned the same error forever, so callers that skip errors (for example, `filter_map(Result::ok)`) did not stop. An error now ends iteration, and `ZipSliceEntries` implements `FusedIterator`.

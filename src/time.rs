@@ -501,6 +501,34 @@ impl DosDateTime {
         Self { time, date }
     }
 
+    /// Creates an MS-DOS datetime from wall-clock components.
+    ///
+    /// Returns `None` when the year is outside the MS-DOS range (1980-2107) or
+    /// any component is invalid for its date.
+    ///
+    /// ```
+    /// use rawzip::time::DosDateTime;
+    ///
+    /// let dos = DosDateTime::from_components(2023, 6, 15, 14, 30, 45).unwrap();
+    /// assert_eq!(dos.year(), 2023);
+    /// assert_eq!(dos.second(), 44);
+    /// assert!(DosDateTime::from_components(1979, 12, 31, 23, 59, 59).is_none());
+    /// ```
+    pub fn from_components(
+        year: u16,
+        month: u8,
+        day: u8,
+        hour: u8,
+        minute: u8,
+        second: u8,
+    ) -> Option<Self> {
+        if !(1980..=2107).contains(&year) {
+            return None;
+        }
+        let datetime = ZipDateTime::<Utc>::from_components(year, month, day, hour, minute, second, 0)?;
+        Some(Self::from(&datetime))
+    }
+
     /// Returns the year (1980-2107).
     #[must_use]
     pub fn year(&self) -> u16 {
@@ -581,8 +609,8 @@ impl DosDateTime {
     }
 }
 
-impl From<&ZipDateTime> for DosDateTime {
-    fn from(zip_dt: &ZipDateTime) -> Self {
+impl<TZ> From<&ZipDateTime<TZ>> for DosDateTime {
+    fn from(zip_dt: &ZipDateTime<TZ>) -> Self {
         // Saturate year to DOS range (1980-2107)
         let dos_year = zip_dt.year.clamp(1980, 2107);
 
@@ -1299,5 +1327,21 @@ mod property_tests {
         assert_eq!(zip_datetime.hour(), dt.hour() as u8, "hour");
         assert_eq!(zip_datetime.minute(), dt.minute() as u8, "minute");
         assert_eq!(zip_datetime.second(), dt.second() as u8, "second");
+    }
+
+    #[test]
+    fn dos_datetime_from_components_validates_inputs() {
+        assert!(DosDateTime::from_components(1980, 1, 1, 0, 0, 0).is_some());
+        assert!(DosDateTime::from_components(2107, 12, 31, 23, 59, 59).is_some());
+        assert!(DosDateTime::from_components(2020, 2, 29, 12, 0, 0).is_some());
+        assert!(DosDateTime::from_components(1979, 12, 31, 23, 59, 59).is_none());
+        assert!(DosDateTime::from_components(2108, 1, 1, 0, 0, 0).is_none());
+        assert!(DosDateTime::from_components(2024, 0, 1, 0, 0, 0).is_none());
+        assert!(DosDateTime::from_components(2024, 13, 1, 0, 0, 0).is_none());
+        assert!(DosDateTime::from_components(2024, 2, 30, 0, 0, 0).is_none());
+        assert!(DosDateTime::from_components(2021, 2, 29, 0, 0, 0).is_none());
+        assert!(DosDateTime::from_components(2024, 1, 1, 24, 0, 0).is_none());
+        assert!(DosDateTime::from_components(2024, 1, 1, 0, 60, 0).is_none());
+        assert!(DosDateTime::from_components(2024, 1, 1, 0, 0, 60).is_none());
     }
 }

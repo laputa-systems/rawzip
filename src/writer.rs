@@ -26,6 +26,15 @@ const ZIP64_THRESHOLD_FILE_SIZE: u64 = u32::MAX as u64;
 const ZIP64_THRESHOLD_OFFSET: u64 = u32::MAX as u64;
 const ZIP64_THRESHOLD_ENTRIES: usize = u16::MAX as usize;
 
+fn effective_dos_datetime(
+    dos_datetime: Option<DosDateTime>,
+    modification_time: Option<&UtcDateTime>,
+) -> DosDateTime {
+    dos_datetime
+        .or_else(|| modification_time.map(DosDateTime::from))
+        .unwrap_or_default()
+}
+
 fn with_resolved_entry_path<T>(
     path: EntryPath<'_>,
     trim_trailing_slash: bool,
@@ -292,6 +301,51 @@ impl Crc32Option {
     }
 }
 
+/// The CRC32 and sizes of an entry's data, known before writing any bytes.
+///
+/// Pass this to [`ZipFileBuilder::known_entry`] to write the values into the
+/// local file header with the data descriptor flag clear and emit no trailing
+/// data descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KnownEntry {
+    crc32: u32,
+    compressed_size: u64,
+    uncompressed_size: u64,
+}
+
+impl KnownEntry {
+    /// Creates a new known entry description.
+    ///
+    /// `compressed_size` precedes `uncompressed_size`, matching the order of
+    /// the local header's size fields.
+    #[inline]
+    pub const fn new(crc32: u32, compressed_size: u64, uncompressed_size: u64) -> Self {
+        Self {
+            crc32,
+            compressed_size,
+            uncompressed_size,
+        }
+    }
+
+    /// The CRC32 checksum of the uncompressed data.
+    #[inline]
+    pub const fn crc32(&self) -> u32 {
+        self.crc32
+    }
+
+    /// The number of compressed bytes that will be written for the entry.
+    #[inline]
+    pub const fn compressed_size(&self) -> u64 {
+        self.compressed_size
+    }
+
+    /// The number of uncompressed bytes described by the entry.
+    #[inline]
+    pub const fn uncompressed_size(&self) -> u64 {
+        self.uncompressed_size
+    }
+}
+
 /// A builder for creating a new file entry in a ZIP archive.
 #[derive(Debug)]
 pub struct ZipFileBuilder<'archive, 'path, W> {
@@ -299,7 +353,14 @@ pub struct ZipFileBuilder<'archive, 'path, W> {
     path: EntryPath<'path>,
     compression_method: CompressionMethod,
     modification_time: Option<UtcDateTime>,
+    dos_datetime: Option<DosDateTime>,
     unix_permissions: Option<u32>,
+    known_entry: Option<KnownEntry>,
+    internal_file_attributes: Option<u16>,
+    external_file_attributes: Option<u32>,
+    version_made_by: Option<u16>,
+    version_needed: Option<u16>,
+    auto_extended_timestamp: bool,
     extra_fields: ExtraFieldsContainer,
     crc32_option: Crc32Option,
     file_comment: Vec<u8>,
@@ -321,10 +382,140 @@ where
     /// Sets the modification time for the file entry.
     ///
     /// Only accepts UTC timestamps to ensure Extended Timestamp fields are written correctly.
+    /// The MS-DOS timestamp in both headers is derived from this value unless
+    /// [`dos_datetime`](Self::dos_datetime) overrides it.
     #[must_use]
     #[inline]
     pub fn last_modified(mut self, modification_time: UtcDateTime) -> Self {
         self.modification_time = Some(modification_time);
+        self
+    }
+
+    /// Sets the MS-DOS modification timestamp written to both headers.
+    ///
+    /// Overrides the DOS timestamp otherwise derived from
+    /// [`last_modified`](Self::last_modified). No Extended Timestamp extra
+    /// field is derived from it; combine with `last_modified` when both the
+    /// DOS fields and the Extended Timestamp are wanted.
+    #[must_use]
+    #[inline]
+    pub fn dos_datetime(mut self, dos_datetime: DosDateTime) -> Self {
+        self.dos_datetime = Some(dos_datetime);
+        self
+    }
+
+    /// Controls whether an Extended Timestamp extra field (0x5455) is added
+    /// automatically to both headers when [`last_modified`](Self::last_modified)
+    /// is set.
+    ///
+    /// Defaults to `true`. Disable it to omit the field or to supply a custom
+    /// one with [`extra_field`](Self::extra_field).
+    #[must_use]
+    #[inline]
+    pub fn auto_extended_timestamp(mut self, enabled: bool) -> Self {
+        self.auto_extended_timestamp = enabled;
+        self
+    }
+
+    /// Supplies the entry's CRC32, compressed size, and uncompressed size
+    /// before the local file header is written.
+    ///
+    /// By default a file entry is streamed: the local file header zeros the
+    /// CRC32 and sizes, bit 3 is set, and a data descriptor follows the
+    /// compressed bytes. With a `KnownEntry`, the local file header carries the
+    /// actual CRC32 and sizes with bit 3 clear, and no data descriptor is
+    /// written. [`ZipEntryWriter::finish`] then validates that the number of
+    /// bytes written matches [`KnownEntry::compressed_size`] and that the
+    /// supplied CRC32 and uncompressed size match.
+    ///
+    /// When the compressed or uncompressed size is at least `0xFFFFFFFF`, the
+    /// local header stores `0xFFFFFFFF` size fields and a local ZIP64 extra
+    /// field carries both 64-bit sizes: uncompressed first, then compressed.
+    ///
+    /// No compression is performed by rawzip: an encoder wrapped around the
+    /// entry produces the compressed bytes, and [`ZipDataWriter::finish`] only
+    /// reports the CRC32 and uncompressed size. With the default
+    /// [`Crc32Option::Calculate`], `config.wrap(encoder)` computes those values
+    /// from the uncompressed stream and `finish` validates them against the
+    /// known entry. [`Crc32Option::Skip`] supplies a zero CRC32, which is
+    /// accepted only when the known CRC32 is zero.
+    ///
+    /// Write stored bytes directly to the entry and pass the known CRC32 and
+    /// uncompressed size to `finish`:
+    ///
+    /// ```rust
+    /// # use std::io::Write;
+    /// # let mut output = std::io::Cursor::new(Vec::new());
+    /// # let mut archive = rawzip::ZipArchiveWriter::new(&mut output);
+    /// let uncompressed = b"hello world";
+    /// let crc = rawzip::crc32(uncompressed);
+    /// let (mut entry, _config) = archive
+    ///     .new_file("file.txt")
+    ///     .known_entry(rawzip::KnownEntry::new(
+    ///         crc,
+    ///         uncompressed.len() as u64,
+    ///         uncompressed.len() as u64,
+    ///     ))
+    ///     .start()?;
+    /// entry.write_all(uncompressed)?;
+    /// entry.finish(rawzip::DataDescriptorOutput::new(
+    ///     crc,
+    ///     uncompressed.len() as u64,
+    /// ))?;
+    /// # archive.finish()?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    #[inline]
+    pub fn known_entry(mut self, known: KnownEntry) -> Self {
+        self.known_entry = Some(known);
+        self
+    }
+
+    /// Sets the raw internal file attributes field in the central directory.
+    ///
+    /// Defaults to `0`.
+    #[must_use]
+    #[inline]
+    pub fn internal_attributes(mut self, attributes: u16) -> Self {
+        self.internal_file_attributes = Some(attributes);
+        self
+    }
+
+    /// Sets the raw external file attributes field in the central directory.
+    ///
+    /// Overrides the default derived from [`unix_permissions`](Self::unix_permissions)
+    /// (mode in the upper 16 bits) and the MS-DOS directory bit for
+    /// directories. It does not affect the default
+    /// [`version_made_by`](Self::version_made_by); set that separately.
+    #[must_use]
+    #[inline]
+    pub fn external_attributes(mut self, attributes: u32) -> Self {
+        self.external_file_attributes = Some(attributes);
+        self
+    }
+
+    /// Sets the raw "version made by" field in the central directory.
+    ///
+    /// Overrides the default derived from [`unix_permissions`](Self::unix_permissions)
+    /// and the effective "version needed to extract" value.
+    #[must_use]
+    #[inline]
+    pub fn version_made_by(mut self, version_made_by: u16) -> Self {
+        self.version_made_by = Some(version_made_by);
+        self
+    }
+
+    /// Sets the raw "version needed to extract" field in both headers.
+    ///
+    /// Overrides the default of `20` (2.0), or `45` (4.5) when the entry needs
+    /// a ZIP64 extra field. A streamed entry's sizes are unknown while its
+    /// local header is written, so without an override its local header keeps
+    /// `20` even when the finished entry's central directory record uses `45`.
+    #[must_use]
+    #[inline]
+    pub fn version_needed(mut self, version_needed: u16) -> Self {
+        self.version_needed = Some(version_needed);
         self
     }
 
@@ -357,7 +548,9 @@ where
     ///
     /// Rawzip will automatically add extra fields:
     ///
-    /// - `EXTENDED_TIMESTAMP` when `last_modified()` is set
+    /// - `EXTENDED_TIMESTAMP` to both headers when `last_modified()` is set,
+    ///   unless disabled with
+    ///   [`auto_extended_timestamp(false)`](Self::auto_extended_timestamp)
     /// - `ZIP64` when 32-bit thresholds are met
     ///
     /// # Examples
@@ -526,7 +719,14 @@ where
         let options = ZipEntryOptions {
             compression_method: self.compression_method,
             modification_time: self.modification_time,
+            dos_datetime: self.dos_datetime,
             unix_permissions: self.unix_permissions,
+            known_entry: self.known_entry,
+            internal_file_attributes: self.internal_file_attributes,
+            external_file_attributes: self.external_file_attributes,
+            version_made_by: self.version_made_by,
+            version_needed: self.version_needed,
+            auto_extended_timestamp: self.auto_extended_timestamp,
             extra_fields: self.extra_fields,
             file_comment: self.file_comment,
             encrypted: self.encrypted,
@@ -545,7 +745,13 @@ pub struct ZipDirBuilder<'a, W> {
     archive: &'a mut ZipArchiveWriter<W>,
     path: EntryPath<'a>,
     modification_time: Option<UtcDateTime>,
+    dos_datetime: Option<DosDateTime>,
     unix_permissions: Option<u32>,
+    internal_file_attributes: Option<u16>,
+    external_file_attributes: Option<u32>,
+    version_made_by: Option<u16>,
+    version_needed: Option<u16>,
+    auto_extended_timestamp: bool,
     extra_fields: ExtraFieldsContainer,
     file_comment: Vec<u8>,
 }
@@ -561,6 +767,67 @@ where
     #[inline]
     pub fn last_modified(mut self, modification_time: UtcDateTime) -> Self {
         self.modification_time = Some(modification_time);
+        self
+    }
+
+    /// Sets the MS-DOS modification timestamp written to both headers.
+    ///
+    /// See [`ZipFileBuilder::dos_datetime`] for details.
+    #[must_use]
+    #[inline]
+    pub fn dos_datetime(mut self, dos_datetime: DosDateTime) -> Self {
+        self.dos_datetime = Some(dos_datetime);
+        self
+    }
+
+    /// Controls whether an Extended Timestamp extra field (0x5455) is added
+    /// automatically when [`last_modified`](Self::last_modified) is set.
+    ///
+    /// See [`ZipFileBuilder::auto_extended_timestamp`] for details.
+    #[must_use]
+    #[inline]
+    pub fn auto_extended_timestamp(mut self, enabled: bool) -> Self {
+        self.auto_extended_timestamp = enabled;
+        self
+    }
+
+    /// Sets the raw internal file attributes field in the central directory.
+    ///
+    /// See [`ZipFileBuilder::internal_attributes`] for details.
+    #[must_use]
+    #[inline]
+    pub fn internal_attributes(mut self, attributes: u16) -> Self {
+        self.internal_file_attributes = Some(attributes);
+        self
+    }
+
+    /// Sets the raw external file attributes field in the central directory.
+    ///
+    /// See [`ZipFileBuilder::external_attributes`] for details.
+    #[must_use]
+    #[inline]
+    pub fn external_attributes(mut self, attributes: u32) -> Self {
+        self.external_file_attributes = Some(attributes);
+        self
+    }
+
+    /// Sets the raw "version made by" field in the central directory.
+    ///
+    /// See [`ZipFileBuilder::version_made_by`] for details.
+    #[must_use]
+    #[inline]
+    pub fn version_made_by(mut self, version_made_by: u16) -> Self {
+        self.version_made_by = Some(version_made_by);
+        self
+    }
+
+    /// Sets the raw "version needed to extract" field in both headers.
+    ///
+    /// See [`ZipFileBuilder::version_needed`] for details.
+    #[must_use]
+    #[inline]
+    pub fn version_needed(mut self, version_needed: u16) -> Self {
+        self.version_needed = Some(version_needed);
         self
     }
 
@@ -603,7 +870,14 @@ where
         let options = ZipEntryOptions {
             compression_method: CompressionMethod::STORE, // Directories always use Store
             modification_time: self.modification_time,
+            dos_datetime: self.dos_datetime,
             unix_permissions: self.unix_permissions,
+            known_entry: None,
+            internal_file_attributes: self.internal_file_attributes,
+            external_file_attributes: self.external_file_attributes,
+            version_made_by: self.version_made_by,
+            version_needed: self.version_needed,
+            auto_extended_timestamp: self.auto_extended_timestamp,
             extra_fields: self.extra_fields,
             file_comment: self.file_comment,
             encrypted: false,
@@ -619,39 +893,64 @@ where
     /// Writes a local file header with filtered extra fields.
     fn write_local_header(
         &mut self,
+        local_header_offset: u64,
         name_bytes: &[u8],
         flags: u16,
         compression_method: CompressionMethod,
         options: &mut ZipEntryOptions,
     ) -> Result<(), Error> {
-        let dos = options
-            .modification_time
-            .as_ref()
-            .map(DosDateTime::from)
-            .unwrap_or_default();
+        let dos = options.effective_dos();
 
-        if let Some(datetime) = options.modification_time.as_ref() {
-            let unix_time = datetime.to_unix().clamp(0, u32::MAX.into()) as u32;
-            let mut data = [0u8; 5];
-            data[0] = 1; // Flags: modification time present
-            data[1..].copy_from_slice(&unix_time.to_le_bytes());
-            options.extra_fields.add_field(
-                ExtraFieldId::EXTENDED_TIMESTAMP,
-                &data,
-                Header::CENTRAL,
-            )?;
+        if options.auto_extended_timestamp {
+            if let Some(datetime) = options.modification_time.as_ref() {
+                let unix_time = datetime.to_unix().clamp(0, u32::MAX.into()) as u32;
+                let mut data = [0u8; 5];
+                data[0] = 1; // Flags: modification time present
+                data[1..].copy_from_slice(&unix_time.to_le_bytes());
+                options.extra_fields.add_field(
+                    ExtraFieldId::EXTENDED_TIMESTAMP,
+                    &data,
+                    Header::LOCAL | Header::CENTRAL,
+                )?;
+            }
         }
+
+        let known_zip64 = options.known_entry_zip64();
+        if let Some(known) = options.known_entry.filter(|_| known_zip64) {
+            let mut payload = [0u8; 16];
+            payload[0..8].copy_from_slice(&known.uncompressed_size.to_le_bytes());
+            payload[8..16].copy_from_slice(&known.compressed_size.to_le_bytes());
+            options
+                .extra_fields
+                .add_field(ExtraFieldId::ZIP64, &payload, Header::LOCAL)?;
+        }
+
+        let (crc32, compressed_size, uncompressed_size) = match options.known_entry {
+            Some(known) if known_zip64 => (known.crc32, u32::MAX, u32::MAX),
+            Some(known) => (
+                known.crc32,
+                known.compressed_size as u32,
+                known.uncompressed_size as u32,
+            ),
+            None => (0, 0, 0),
+        };
+        let needs_zip64 = known_zip64 || local_header_offset >= ZIP64_THRESHOLD_OFFSET;
+        let version_needed = options.version_needed.unwrap_or(if needs_zip64 {
+            ZIP64_VERSION_NEEDED
+        } else {
+            DEFAULT_VERSION_NEEDED
+        });
 
         let header = ZipLocalFileHeaderFixed {
             signature: ZipLocalFileHeaderFixed::SIGNATURE,
-            version_needed: DEFAULT_VERSION_NEEDED,
+            version_needed,
             flags: EntryFlags::new(flags),
             compression_method,
             last_mod_time: dos.packed_time(),
             last_mod_date: dos.packed_date(),
-            crc32: 0, // must be zero if data descriptor is used (4.4.4)
-            compressed_size: 0,
-            uncompressed_size: 0,
+            crc32,
+            compressed_size,
+            uncompressed_size,
             file_name_len: name_bytes.len() as u16,
             extra_field_len: options.extra_fields.local_size,
         };
@@ -685,7 +984,13 @@ where
             archive: self,
             path: path.into(),
             modification_time: None,
+            dos_datetime: None,
             unix_permissions: None,
+            internal_file_attributes: None,
+            external_file_attributes: None,
+            version_made_by: None,
+            version_needed: None,
+            auto_extended_timestamp: true,
             extra_fields: ExtraFieldsContainer::new(),
             file_comment: Vec::new(),
         }
@@ -725,15 +1030,18 @@ where
 
         let local_header_offset = self.writer.count();
         let flags = if needs_utf8 { FLAG_UTF8_ENCODING } else { 0 };
-
-        // Store the path bytes in the central buffer.
         let name_len = path_bytes.len() as u16;
-        self.file_names.extend_from_slice(path_bytes);
-
         let file_comment_len = comment_len(&options.file_comment)?;
 
-        self.write_local_header(path_bytes, flags, CompressionMethod::STORE, &mut options)?;
+        self.write_local_header(
+            local_header_offset,
+            path_bytes,
+            flags,
+            CompressionMethod::STORE,
+            &mut options,
+        )?;
 
+        self.file_names.extend_from_slice(path_bytes);
         self.file_comments.extend_from_slice(&options.file_comment);
 
         let file_header = FileHeader {
@@ -746,9 +1054,16 @@ where
             crc: 0,
             flags,
             modification_time: options.modification_time,
+            dos_datetime: options.dos_datetime,
             unix_permissions: options.unix_permissions,
+            internal_file_attributes: options.internal_file_attributes,
+            external_file_attributes: options.external_file_attributes,
+            version_made_by: options.version_made_by,
+            version_needed: options.version_needed,
             extra_fields: options.extra_fields,
         };
+        let version_needed = file_header.effective_version_needed();
+        let last_modified_dos = file_header.effective_dos();
         self.files.push(file_header);
 
         Ok(WrittenZipEntry {
@@ -758,12 +1073,8 @@ where
             uncompressed_size: 0,
             compression_method: CompressionMethod::STORE,
             flags: EntryFlags::new(flags),
-            version_needed: DEFAULT_VERSION_NEEDED,
-            last_modified_dos: options
-                .modification_time
-                .as_ref()
-                .map(DosDateTime::from)
-                .unwrap_or_default(),
+            version_needed,
+            last_modified_dos,
         })
     }
 
@@ -797,7 +1108,14 @@ where
             path: path.into(),
             compression_method: CompressionMethod::STORE,
             modification_time: None,
+            dos_datetime: None,
             unix_permissions: None,
+            known_entry: None,
+            internal_file_attributes: None,
+            external_file_attributes: None,
+            version_made_by: None,
+            version_needed: None,
+            auto_extended_timestamp: true,
             extra_fields: ExtraFieldsContainer::new(),
             crc32_option: Crc32Option::default(),
             file_comment: Vec::new(),
@@ -830,7 +1148,11 @@ where
         }
 
         let local_header_offset = self.writer.count();
-        let mut flags = FLAG_DATA_DESCRIPTOR;
+        let mut flags = if options.known_entry.is_some() {
+            0
+        } else {
+            FLAG_DATA_DESCRIPTOR
+        };
         if needs_utf8 {
             flags |= FLAG_UTF8_ENCODING;
         }
@@ -838,14 +1160,20 @@ where
             flags |= FLAG_ENCRYPTED;
         }
 
-        // Store the path bytes in the central buffer.
         let name_len = path_bytes.len() as u16;
-        self.file_names.extend_from_slice(path_bytes);
-
         let file_comment_len = comment_len(&options.file_comment)?;
 
-        self.write_local_header(path_bytes, flags, options.compression_method, &mut options)?;
+        self.write_local_header(
+            local_header_offset,
+            path_bytes,
+            flags,
+            options.compression_method,
+            &mut options,
+        )?;
 
+        let name_start = self.file_names.len();
+        let comment_start = self.file_comments.len();
+        self.file_names.extend_from_slice(path_bytes);
         self.file_comments.extend_from_slice(&options.file_comment);
 
         Ok(ZipEntryWriter {
@@ -853,11 +1181,19 @@ where
             compressed_bytes: 0,
             name_len,
             file_comment_len,
+            name_start,
+            comment_start,
             local_header_offset,
             compression_method: options.compression_method,
             flags,
             modification_time: options.modification_time,
+            dos_datetime: options.dos_datetime,
             unix_permissions: options.unix_permissions,
+            known_entry: options.known_entry,
+            internal_file_attributes: options.internal_file_attributes,
+            external_file_attributes: options.external_file_attributes,
+            version_made_by: options.version_made_by,
+            version_needed: options.version_needed,
             extra_fields: options.extra_fields,
         })
     }
@@ -879,6 +1215,16 @@ where
             file.finalize_extra_fields()?;
         }
 
+        let zip64_version_made_by = self
+            .files
+            .iter()
+            .map(|file| {
+                let version_needed = file.effective_version_needed();
+                file.effective_version_made_by(version_needed)
+            })
+            .max()
+            .unwrap_or(0);
+
         let mut name_offset = 0;
         let mut comment_offset = 0;
 
@@ -888,28 +1234,9 @@ where
             let file_name = &self.file_names[name_offset..new_name_offset];
 
             let is_dir = ZipFilePath::from_bytes(file_name).is_dir();
-            let external_file_attrs = file.unix_permissions.map(|x| x << 16).unwrap_or(0)
-                | if is_dir { MSDOS_DIR } else { 0 };
-
-            // Version made by and version needed to extract
-            let version_needed = if file.needs_zip64() {
-                ZIP64_VERSION_NEEDED
-            } else {
-                DEFAULT_VERSION_NEEDED
-            };
-
-            // Set version_made_by to indicate Unix when Unix permissions are present
-            let creator_system = file
-                .unix_permissions
-                .map(|_| CreatorSystem::UNIX)
-                .unwrap_or(CreatorSystem::FAT);
-            let version_made_by = VersionMadeBy::new(creator_system, version_needed as u8).as_u16();
-
-            let dos = file
-                .modification_time
-                .as_ref()
-                .map(DosDateTime::from)
-                .unwrap_or_default();
+            let version_needed = file.effective_version_needed();
+            let version_made_by = file.effective_version_made_by(version_needed);
+            let dos = file.effective_dos();
 
             let header = ZipFileHeaderFixed {
                 signature: CENTRAL_HEADER_SIGNATURE,
@@ -926,8 +1253,8 @@ where
                 extra_field_len: file.extra_fields.central_size,
                 file_comment_len: file.file_comment_len,
                 disk_number_start: 0,
-                internal_file_attrs: 0,
-                external_file_attrs,
+                internal_file_attrs: file.internal_file_attributes.unwrap_or(0),
+                external_file_attrs: file.effective_external_file_attrs(is_dir),
                 local_header_offset: file.local_header_offset.min(ZIP64_THRESHOLD_OFFSET) as u32,
             };
 
@@ -963,6 +1290,7 @@ where
             // Write ZIP64 End of Central Directory Record
             write_zip64_eocd(
                 &mut self.writer,
+                zip64_version_made_by,
                 total_entries as u64,
                 central_directory_size,
                 central_directory_offset,
@@ -1014,11 +1342,19 @@ pub struct ZipEntryWriter<'a, W> {
     compressed_bytes: u64,
     name_len: u16,
     file_comment_len: u16,
+    name_start: usize,
+    comment_start: usize,
     local_header_offset: u64,
     compression_method: CompressionMethod,
     flags: u16,
     modification_time: Option<UtcDateTime>,
+    dos_datetime: Option<DosDateTime>,
     unix_permissions: Option<u32>,
+    known_entry: Option<KnownEntry>,
+    internal_file_attributes: Option<u16>,
+    external_file_attributes: Option<u32>,
+    version_made_by: Option<u16>,
+    version_needed: Option<u16>,
     extra_fields: ExtraFieldsContainer,
 }
 
@@ -1060,69 +1396,118 @@ impl<'a, W> ZipEntryWriter<'a, W> {
     /// Mirrors [`ZipFileHeaderRecord::last_modified_dos`](crate::ZipFileHeaderRecord::last_modified_dos)
     /// on the reader side.
     pub fn last_modified_dos(&self) -> DosDateTime {
-        self.modification_time
-            .as_ref()
-            .map(DosDateTime::from)
-            .unwrap_or_default()
+        effective_dos_datetime(self.dos_datetime, self.modification_time.as_ref())
+    }
+
+    fn reject(self, err: Error) -> Result<WrittenZipEntry, Error> {
+        self.inner.file_names.truncate(self.name_start);
+        self.inner.file_comments.truncate(self.comment_start);
+        Err(err)
     }
 
     /// Finishes writing the file entry.
     ///
     /// This writes the data descriptor, adds the file entry to the central
     /// directory, and returns a description of the written entry.
+    ///
+    /// For an entry created with [`ZipFileBuilder::known_entry`], no data
+    /// descriptor is written. Instead the compressed byte count and the
+    /// supplied CRC32 and uncompressed size are validated against the known
+    /// values, and an error is returned on mismatch. A rejected entry leaves
+    /// its bytes in the archive stream but no central directory record, so
+    /// further entries may be written and the archive finished normally.
+    ///
+    /// # Errors
+    ///
+    /// For a known entry, returns [`ErrorKind::InvalidSize`] when the written
+    /// compressed byte count or the supplied uncompressed size differs from
+    /// the known value, and [`ErrorKind::InvalidChecksum`] when the supplied
+    /// CRC32 differs.
     pub fn finish(self, mut output: DataDescriptorOutput) -> Result<WrittenZipEntry, Error>
     where
         W: Write,
     {
-        output.compressed_size = self.compressed_bytes;
-        let mut buffer = [0u8; 24];
-        buffer[0..4].copy_from_slice(&DataDescriptor::SIGNATURE.to_le_bytes());
-        buffer[4..8].copy_from_slice(&output.crc.to_le_bytes());
+        let compressed_bytes = self.compressed_bytes;
+        output.compressed_size = compressed_bytes;
+        let (crc, compressed_size, uncompressed_size) = match self.known_entry {
+            Some(known) => {
+                if compressed_bytes != known.compressed_size {
+                    return self.reject(Error::from(ErrorKind::InvalidSize {
+                        expected: known.compressed_size,
+                        actual: compressed_bytes,
+                    }));
+                }
+                if output.crc != known.crc32 {
+                    return self.reject(Error::from(ErrorKind::InvalidChecksum {
+                        expected: known.crc32,
+                        actual: output.crc,
+                    }));
+                }
+                if output.uncompressed_size != known.uncompressed_size {
+                    return self.reject(Error::from(ErrorKind::InvalidSize {
+                        expected: known.uncompressed_size,
+                        actual: output.uncompressed_size,
+                    }));
+                }
+                (known.crc32, known.compressed_size, known.uncompressed_size)
+            }
+            None => {
+                let mut buffer = [0u8; 24];
+                buffer[0..4].copy_from_slice(&DataDescriptor::SIGNATURE.to_le_bytes());
+                buffer[4..8].copy_from_slice(&output.crc.to_le_bytes());
 
-        let out_data = if output.compressed_size >= ZIP64_THRESHOLD_FILE_SIZE
-            || output.uncompressed_size >= ZIP64_THRESHOLD_FILE_SIZE
-        {
-            // Use 64-bit sizes for ZIP64
-            buffer[8..16].copy_from_slice(&output.compressed_size.to_le_bytes());
-            buffer[16..24].copy_from_slice(&output.uncompressed_size.to_le_bytes());
-            &buffer[..]
-        } else {
-            // Use 32-bit sizes for standard ZIP
-            buffer[8..12].copy_from_slice(&(output.compressed_size as u32).to_le_bytes());
-            buffer[12..16].copy_from_slice(&(output.uncompressed_size as u32).to_le_bytes());
-            &buffer[..16]
+                let out_data = if output.compressed_size >= ZIP64_THRESHOLD_FILE_SIZE
+                    || output.uncompressed_size >= ZIP64_THRESHOLD_FILE_SIZE
+                {
+                    // Use 64-bit sizes for ZIP64
+                    buffer[8..16].copy_from_slice(&output.compressed_size.to_le_bytes());
+                    buffer[16..24].copy_from_slice(&output.uncompressed_size.to_le_bytes());
+                    &buffer[..]
+                } else {
+                    // Use 32-bit sizes for standard ZIP
+                    buffer[8..12]
+                        .copy_from_slice(&(output.compressed_size as u32).to_le_bytes());
+                    buffer[12..16]
+                        .copy_from_slice(&(output.uncompressed_size as u32).to_le_bytes());
+                    &buffer[..16]
+                };
+
+                self.inner.writer.write_all(out_data)?;
+                (output.crc, output.compressed_size, output.uncompressed_size)
+            }
         };
-
-        self.inner.writer.write_all(out_data)?;
 
         let file_header = FileHeader {
             name_len: self.name_len,
             file_comment_len: self.file_comment_len,
             compression_method: self.compression_method,
             local_header_offset: self.local_header_offset,
-            compressed_size: output.compressed_size,
-            uncompressed_size: output.uncompressed_size,
-            crc: output.crc,
+            compressed_size,
+            uncompressed_size,
+            crc,
             flags: self.flags,
             modification_time: self.modification_time,
+            dos_datetime: self.dos_datetime,
             unix_permissions: self.unix_permissions,
+            internal_file_attributes: self.internal_file_attributes,
+            external_file_attributes: self.external_file_attributes,
+            version_made_by: self.version_made_by,
+            version_needed: self.version_needed,
             extra_fields: self.extra_fields,
         };
+        let version_needed = file_header.effective_version_needed();
+        let last_modified_dos = file_header.effective_dos();
         self.inner.files.push(file_header);
 
         Ok(WrittenZipEntry {
             local_header_offset: self.local_header_offset,
-            crc32: output.crc,
-            compressed_size: output.compressed_size,
-            uncompressed_size: output.uncompressed_size,
+            crc32: crc,
+            compressed_size,
+            uncompressed_size,
             compression_method: self.compression_method,
             flags: EntryFlags::new(self.flags),
-            version_needed: DEFAULT_VERSION_NEEDED,
-            last_modified_dos: self
-                .modification_time
-                .as_ref()
-                .map(DosDateTime::from)
-                .unwrap_or_default(),
+            version_needed,
+            last_modified_dos,
         })
     }
 }
@@ -1387,7 +1772,12 @@ struct FileHeader {
     crc: u32,
     flags: u16,
     modification_time: Option<UtcDateTime>,
+    dos_datetime: Option<DosDateTime>,
     unix_permissions: Option<u32>,
+    internal_file_attributes: Option<u16>,
+    external_file_attributes: Option<u32>,
+    version_made_by: Option<u16>,
+    version_needed: Option<u16>,
     extra_fields: ExtraFieldsContainer,
 }
 
@@ -1396,6 +1786,37 @@ impl FileHeader {
         self.compressed_size >= ZIP64_THRESHOLD_FILE_SIZE
             || self.uncompressed_size >= ZIP64_THRESHOLD_FILE_SIZE
             || self.local_header_offset >= ZIP64_THRESHOLD_OFFSET
+    }
+
+    fn effective_dos(&self) -> DosDateTime {
+        effective_dos_datetime(self.dos_datetime, self.modification_time.as_ref())
+    }
+
+    fn effective_version_needed(&self) -> u16 {
+        self.version_needed.unwrap_or(if self.needs_zip64() {
+            ZIP64_VERSION_NEEDED
+        } else {
+            DEFAULT_VERSION_NEEDED
+        })
+    }
+
+    fn effective_version_made_by(&self, version_needed: u16) -> u16 {
+        if let Some(version_made_by) = self.version_made_by {
+            return version_made_by;
+        }
+        let creator_system = self
+            .unix_permissions
+            .map(|_| CreatorSystem::UNIX)
+            .unwrap_or(CreatorSystem::FAT);
+        VersionMadeBy::new(creator_system, version_needed as u8).as_u16()
+    }
+
+    fn effective_external_file_attrs(&self, is_dir: bool) -> u32 {
+        if let Some(attributes) = self.external_file_attributes {
+            return attributes;
+        }
+        self.unix_permissions.map(|x| x << 16).unwrap_or(0)
+            | if is_dir { MSDOS_DIR } else { 0 }
     }
 
     fn finalize_extra_fields(&mut self) -> Result<(), Error> {
@@ -1434,6 +1855,7 @@ fn comment_len(comment: &[u8]) -> Result<u16, Error> {
 /// Writes the ZIP64 End of Central Directory Record
 fn write_zip64_eocd<W>(
     writer: &mut W,
+    version_made_by: u16,
     total_entries: u64,
     central_directory_size: u64,
     central_directory_offset: u64,
@@ -1448,8 +1870,8 @@ where
     let record_size = (ZIP64_EOCD_SIZE - 12) as u64;
     writer.write_all(&record_size.to_le_bytes())?;
 
-    // Version made by
-    writer.write_all(&ZIP64_VERSION_NEEDED.to_le_bytes())?;
+    // Version made by: the maximum across written entries
+    writer.write_all(&version_made_by.to_le_bytes())?;
 
     // Version needed to extract
     writer.write_all(&ZIP64_VERSION_NEEDED.to_le_bytes())?;
@@ -1499,10 +1921,30 @@ where
 struct ZipEntryOptions {
     compression_method: CompressionMethod,
     modification_time: Option<UtcDateTime>,
+    dos_datetime: Option<DosDateTime>,
     unix_permissions: Option<u32>,
+    known_entry: Option<KnownEntry>,
+    internal_file_attributes: Option<u16>,
+    external_file_attributes: Option<u32>,
+    version_made_by: Option<u16>,
+    version_needed: Option<u16>,
+    auto_extended_timestamp: bool,
     extra_fields: ExtraFieldsContainer,
     file_comment: Vec<u8>,
     encrypted: bool,
+}
+
+impl ZipEntryOptions {
+    fn effective_dos(&self) -> DosDateTime {
+        effective_dos_datetime(self.dos_datetime, self.modification_time.as_ref())
+    }
+
+    fn known_entry_zip64(&self) -> bool {
+        self.known_entry.is_some_and(|known| {
+            known.compressed_size >= ZIP64_THRESHOLD_FILE_SIZE
+                || known.uncompressed_size >= ZIP64_THRESHOLD_FILE_SIZE
+        })
+    }
 }
 
 #[cfg(test)]
