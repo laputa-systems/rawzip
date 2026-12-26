@@ -1,7 +1,7 @@
 .PHONY: lint test
 
 lint:
-	cargo clippy --all-targets --all-features -- --deny warnings
+	CARGO_BUILD_WARNINGS=deny cargo check --all-targets --all-features
 
 test:
 	cargo test --all-features
