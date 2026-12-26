@@ -21,7 +21,9 @@ const FLAG_ENCRYPTED: u16 = 0x01; // bit 0: file is encrypted
 const FLAG_DATA_DESCRIPTOR: u16 = 0x08; // bit 3: data descriptor present
 const FLAG_UTF8_ENCODING: u16 = 0x800; // bit 11: UTF-8 encoding flag (EFS)
 
-// ZIP64 thresholds - when to switch to ZIP64 format
+// ZIP64 thresholds: a value strictly greater than the threshold switches to
+// ZIP64; fields at or above the threshold are carried by a ZIP64 extra field
+// once one is emitted.
 const ZIP64_THRESHOLD_FILE_SIZE: u64 = u32::MAX as u64;
 const ZIP64_THRESHOLD_OFFSET: u64 = u32::MAX as u64;
 const ZIP64_THRESHOLD_ENTRIES: usize = u16::MAX as usize;
@@ -360,6 +362,7 @@ pub struct ZipFileBuilder<'archive, 'path, W> {
     external_file_attributes: Option<u32>,
     version_made_by: Option<u16>,
     version_needed: Option<u16>,
+    utf8_flag: Option<bool>,
     auto_extended_timestamp: bool,
     extra_fields: ExtraFieldsContainer,
     crc32_option: Crc32Option,
@@ -428,9 +431,10 @@ where
     /// bytes written matches [`KnownEntry::compressed_size`] and that the
     /// supplied CRC32 and uncompressed size match.
     ///
-    /// When the compressed or uncompressed size is at least `0xFFFFFFFF`, the
-    /// local header stores `0xFFFFFFFF` size fields and a local ZIP64 extra
-    /// field carries both 64-bit sizes: uncompressed first, then compressed.
+    /// When the compressed or uncompressed size is greater than `0xFFFFFFFF`,
+    /// the local header stores `0xFFFFFFFF` size fields and a local ZIP64
+    /// extra field carries both 64-bit sizes: uncompressed first, then
+    /// compressed.
     ///
     /// No compression is performed by rawzip: an encoder wrapped around the
     /// entry produces the compressed bytes, and [`ZipDataWriter::finish`] only
@@ -508,14 +512,28 @@ where
 
     /// Sets the raw "version needed to extract" field in both headers.
     ///
-    /// Overrides the default of `20` (2.0), or `45` (4.5) when the entry needs
-    /// a ZIP64 extra field. A streamed entry's sizes are unknown while its
-    /// local header is written, so without an override its local header keeps
-    /// `20` even when the finished entry's central directory record uses `45`.
+    /// Overrides the default of `20` (2.0), or `45` (4.5) when a size or the
+    /// local header offset exceeds `0xFFFFFFFF`. A streamed entry's sizes are
+    /// unknown while its local header is written, so without an override its
+    /// local header keeps `20` even when the finished entry's central
+    /// directory record uses `45`.
     #[must_use]
     #[inline]
     pub fn version_needed(mut self, version_needed: u16) -> Self {
         self.version_needed = Some(version_needed);
+        self
+    }
+
+    /// Forces the UTF-8 general purpose flag (bit 11) on or off.
+    ///
+    /// By default the flag is set when the resolved path needs UTF-8 encoding;
+    /// [`EntryPath::verbatim`](crate::path::EntryPath::verbatim) paths never set
+    /// it. An override applies after path resolution, so a verbatim path of
+    /// valid UTF-8 bytes can keep its exact bytes and also set the flag.
+    #[must_use]
+    #[inline]
+    pub fn utf8_flag(mut self, enabled: bool) -> Self {
+        self.utf8_flag = Some(enabled);
         self
     }
 
@@ -551,7 +569,7 @@ where
     /// - `EXTENDED_TIMESTAMP` to both headers when `last_modified()` is set,
     ///   unless disabled with
     ///   [`auto_extended_timestamp(false)`](Self::auto_extended_timestamp)
-    /// - `ZIP64` when 32-bit thresholds are met
+    /// - `ZIP64` when a size or offset exceeds its 32-bit limit
     ///
     /// # Examples
     ///
@@ -726,6 +744,7 @@ where
             external_file_attributes: self.external_file_attributes,
             version_made_by: self.version_made_by,
             version_needed: self.version_needed,
+            utf8_flag: self.utf8_flag,
             auto_extended_timestamp: self.auto_extended_timestamp,
             extra_fields: self.extra_fields,
             file_comment: self.file_comment,
@@ -751,6 +770,7 @@ pub struct ZipDirBuilder<'a, W> {
     external_file_attributes: Option<u32>,
     version_made_by: Option<u16>,
     version_needed: Option<u16>,
+    utf8_flag: Option<bool>,
     auto_extended_timestamp: bool,
     extra_fields: ExtraFieldsContainer,
     file_comment: Vec<u8>,
@@ -831,6 +851,16 @@ where
         self
     }
 
+    /// Forces the UTF-8 general purpose flag (bit 11) on or off.
+    ///
+    /// See [`ZipFileBuilder::utf8_flag`] for details.
+    #[must_use]
+    #[inline]
+    pub fn utf8_flag(mut self, enabled: bool) -> Self {
+        self.utf8_flag = Some(enabled);
+        self
+    }
+
     /// Sets the Unix permissions for the directory entry.
     ///
     /// See [`ZipFileBuilder::unix_permissions`] for details.
@@ -877,6 +907,7 @@ where
             external_file_attributes: self.external_file_attributes,
             version_made_by: self.version_made_by,
             version_needed: self.version_needed,
+            utf8_flag: self.utf8_flag,
             auto_extended_timestamp: self.auto_extended_timestamp,
             extra_fields: self.extra_fields,
             file_comment: self.file_comment,
@@ -934,7 +965,7 @@ where
             ),
             None => (0, 0, 0),
         };
-        let needs_zip64 = known_zip64 || local_header_offset >= ZIP64_THRESHOLD_OFFSET;
+        let needs_zip64 = known_zip64 || local_header_offset > ZIP64_THRESHOLD_OFFSET;
         let version_needed = options.version_needed.unwrap_or(if needs_zip64 {
             ZIP64_VERSION_NEEDED
         } else {
@@ -990,6 +1021,7 @@ where
             external_file_attributes: None,
             version_made_by: None,
             version_needed: None,
+            utf8_flag: None,
             auto_extended_timestamp: true,
             extra_fields: ExtraFieldsContainer::new(),
             file_comment: Vec::new(),
@@ -1029,6 +1061,7 @@ where
         }
 
         let local_header_offset = self.writer.count();
+        let needs_utf8 = options.utf8_flag.unwrap_or(needs_utf8);
         let flags = if needs_utf8 { FLAG_UTF8_ENCODING } else { 0 };
         let name_len = path_bytes.len() as u16;
         let file_comment_len = comment_len(&options.file_comment)?;
@@ -1115,6 +1148,7 @@ where
             external_file_attributes: None,
             version_made_by: None,
             version_needed: None,
+            utf8_flag: None,
             auto_extended_timestamp: true,
             extra_fields: ExtraFieldsContainer::new(),
             crc32_option: Crc32Option::default(),
@@ -1148,6 +1182,7 @@ where
         }
 
         let local_header_offset = self.writer.count();
+        let needs_utf8 = options.utf8_flag.unwrap_or(needs_utf8);
         let mut flags = if options.known_entry.is_some() {
             0
         } else {
@@ -1278,10 +1313,9 @@ where
 
         let central_directory_end = self.writer.count();
         let central_directory_size = central_directory_end - central_directory_offset;
-        let needs_zip64 = total_entries >= ZIP64_THRESHOLD_ENTRIES
-            || central_directory_size >= ZIP64_THRESHOLD_OFFSET
-            || central_directory_offset >= ZIP64_THRESHOLD_OFFSET
-            || self.files.iter().any(FileHeader::needs_zip64);
+        let needs_zip64 = total_entries > ZIP64_THRESHOLD_ENTRIES
+            || central_directory_size > ZIP64_THRESHOLD_OFFSET
+            || central_directory_offset > ZIP64_THRESHOLD_OFFSET;
 
         // Write ZIP64 structures if needed
         if needs_zip64 {
@@ -1783,9 +1817,9 @@ struct FileHeader {
 
 impl FileHeader {
     fn needs_zip64(&self) -> bool {
-        self.compressed_size >= ZIP64_THRESHOLD_FILE_SIZE
-            || self.uncompressed_size >= ZIP64_THRESHOLD_FILE_SIZE
-            || self.local_header_offset >= ZIP64_THRESHOLD_OFFSET
+        self.compressed_size > ZIP64_THRESHOLD_FILE_SIZE
+            || self.uncompressed_size > ZIP64_THRESHOLD_FILE_SIZE
+            || self.local_header_offset > ZIP64_THRESHOLD_OFFSET
     }
 
     fn effective_dos(&self) -> DosDateTime {
@@ -1928,6 +1962,7 @@ struct ZipEntryOptions {
     external_file_attributes: Option<u32>,
     version_made_by: Option<u16>,
     version_needed: Option<u16>,
+    utf8_flag: Option<bool>,
     auto_extended_timestamp: bool,
     extra_fields: ExtraFieldsContainer,
     file_comment: Vec<u8>,
@@ -1941,8 +1976,8 @@ impl ZipEntryOptions {
 
     fn known_entry_zip64(&self) -> bool {
         self.known_entry.is_some_and(|known| {
-            known.compressed_size >= ZIP64_THRESHOLD_FILE_SIZE
-                || known.uncompressed_size >= ZIP64_THRESHOLD_FILE_SIZE
+            known.compressed_size > ZIP64_THRESHOLD_FILE_SIZE
+                || known.uncompressed_size > ZIP64_THRESHOLD_FILE_SIZE
         })
     }
 }

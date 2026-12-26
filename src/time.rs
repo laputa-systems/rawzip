@@ -501,6 +501,29 @@ impl DosDateTime {
         Self { time, date }
     }
 
+    /// Creates an MS-DOS datetime from raw packed time and date words.
+    ///
+    /// No validation or range clamping is applied; the words are stored
+    /// as given. This allows writing timestamps outside the 1980-2107 DOS
+    /// range using the uncapped arithmetic some producers (such as Git)
+    /// apply.
+    ///
+    /// ```
+    /// use rawzip::time::DosDateTime;
+    ///
+    /// // 1970-01-01 00:00:00 as Git packs it: (1970 - 1980) << 9 | 1 << 5 | 1
+    /// let dos = DosDateTime::from_raw(0, 0xEC21);
+    /// assert_eq!(dos.packed_time(), 0);
+    /// assert_eq!(dos.packed_date(), 0xEC21);
+    /// ```
+    #[must_use]
+    pub const fn from_raw(packed_time: u16, packed_date: u16) -> Self {
+        Self {
+            time: packed_time,
+            date: packed_date,
+        }
+    }
+
     /// Creates an MS-DOS datetime from wall-clock components.
     ///
     /// Returns `None` when the year is outside the MS-DOS range (1980-2107) or
@@ -610,6 +633,10 @@ impl DosDateTime {
 }
 
 impl<TZ> From<&ZipDateTime<TZ>> for DosDateTime {
+    /// Converts a Zip datetime to MS-DOS packed words, clamping the year.
+    ///
+    /// The year is clamped to the DOS range 1980-2107; use
+    /// [`DosDateTime::from_raw`] for uncapped packing.
     fn from(zip_dt: &ZipDateTime<TZ>) -> Self {
         // Saturate year to DOS range (1980-2107)
         let dos_year = zip_dt.year.clamp(1980, 2107);

@@ -1,3 +1,21 @@
+## v0.7.0 - December 26th, 2026
+
+ZIP64 boundary conditions now follow the specification's "too small to hold" rule and Git's archive output: a field strictly greater than its 32-bit (or 16-bit entry count) limit triggers ZIP64, while a value at the limit stays in the classic record.
+
+### Breaking change: ZIP64 triggers are strict `>`
+
+- Local and central ZIP64 extra fields and the default "version needed to extract" of `45` now trigger when a compressed size, uncompressed size, or local header offset is greater than `0xFFFFFFFF` (previously at or above). A size of exactly `0xFFFFFFFF` is written as-is with no extra field.
+- The ZIP64 end of central directory record and locator are written when the entry count exceeds `0xFFFF`, or the central directory's size or offset exceeds `0xFFFFFFFF`. An archive with exactly 65,535 entries, or entries whose local header offset is exactly `0xFFFFFFFF`, stays classic. Previously any entry needing ZIP64 also wrote the ZIP64 trailer, so a compressible entry over 4 GiB with a small central directory still emitted the trailer; the trailer is now omitted there, matching Git.
+- Once a ZIP64 extra field is emitted, its payload still carries every field at or above `0xFFFFFFFF` in order: uncompressed size, compressed size, local header offset.
+- The data descriptor still uses 64-bit sizes when either size is at or above `0xFFFFFFFF`.
+
+This supersedes the inclusive (`>=`) thresholds described in v0.6.0.
+
+### Additions
+
+- `utf8_flag(bool)` on `ZipFileBuilder` and `ZipDirBuilder` forces the general purpose UTF-8 flag (bit 11) on or off after path resolution. Combined with `EntryPath::verbatim`, a caller can write exact path bytes that carry the UTF-8 flag.
+- `DosDateTime::from_raw(packed_time, packed_date)` constructs an MS-DOS timestamp from raw packed words without validation or clamping, for producers that pack dates outside 1980-2107 arithmetically. `from_components` and `From<&ZipDateTime>` keep their validation and clamping.
+
 ## v0.6.0 - December 26th, 2026
 
 Writer and reader additions for callers that must reproduce Git's archive serialization:

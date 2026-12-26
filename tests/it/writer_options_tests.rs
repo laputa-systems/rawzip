@@ -1,4 +1,5 @@
 use rawzip::extra_fields::{ExtraFieldId, ExtraFields};
+use rawzip::path::EntryPath;
 use rawzip::time::{DosDateTime, UtcDateTime};
 use rawzip::{
     CompressionMethod, Crc32Option, DataDescriptorOutput, ErrorKind, Header, KnownEntry, ZipArchive,
@@ -1068,5 +1069,487 @@ fn directory_extended_timestamp_controls() {
     assert_eq!(
         manual_record.last_modified(),
         rawzip::time::ZipDateTimeKind::Utc(UtcDateTime::from_unix(1_700_000_000))
+    );
+}
+
+fn flags_u16(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap())
+}
+
+#[test]
+fn utf8_flag_override_writes_exact_verbatim_bytes() {
+    // Exact bytes as Git writes them for `caf\é.txt` (bytes
+    // 63 61 66 5c c3 a9 2e 74 78 74): backslash preserved, UTF-8 flag set.
+    let exact = b"caf\\\xc3\xa9.txt";
+    assert_eq!(exact, &[0x63, 0x61, 0x66, 0x5c, 0xc3, 0xa9, 0x2e, 0x74, 0x78, 0x74]);
+    let dir_bytes = b"d\xc3\xa9/";
+
+    let mut output = Cursor::new(Vec::new());
+    {
+        let mut archive = ZipArchiveWriter::new(&mut output);
+        let (mut entry, _config) = archive
+            .new_file(EntryPath::verbatim(exact.as_slice()))
+            .utf8_flag(true)
+            .start()
+            .unwrap();
+        entry.write_all(b"data").unwrap();
+        entry
+            .finish(DataDescriptorOutput::new(rawzip::crc32(b"data"), 4))
+            .unwrap();
+
+        // Force the flag off on a conformant non-ASCII path.
+        let (mut entry, _config) = archive
+            .new_file("caf\u{e9}.txt")
+            .utf8_flag(false)
+            .start()
+            .unwrap();
+        entry.write_all(b"off").unwrap();
+        entry
+            .finish(DataDescriptorOutput::new(rawzip::crc32(b"off"), 3))
+            .unwrap();
+
+        // Directory: exact verbatim UTF-8 bytes with the flag forced on.
+        archive
+            .new_dir(EntryPath::verbatim(dir_bytes.as_slice()))
+            .utf8_flag(true)
+            .create()
+            .unwrap();
+
+        archive.finish().unwrap();
+    }
+    let bytes = output.into_inner();
+
+    // Local header: UTF-8 bit set, exact bytes preserved.
+    assert_ne!(flags_u16(&bytes, 6) & 0x0800, 0);
+    let local_name = &bytes[30..30 + exact.len()];
+    assert_eq!(local_name, exact);
+
+    // Central directory: flag set, exact bytes preserved.
+    let cd = central_header_offset(&bytes);
+    assert_ne!(flags_u16(&bytes, cd + 8) & 0x0800, 0);
+    assert_eq!(&bytes[cd + 46..cd + 46 + exact.len()], exact);
+
+    let archive = ZipArchive::from_slice(&bytes).unwrap();
+    let records: Vec<_> = archive.entries().collect();
+    assert_eq!(records.len(), 3);
+
+    let exact_record = records[0].as_ref().unwrap();
+    assert_eq!(exact_record.file_path().as_ref(), exact);
+    assert!(exact_record.flags().is_utf8());
+    let local = archive.get_entry(exact_record.wayfinder()).unwrap();
+    assert!(local.local_header().flags().is_utf8());
+    assert_eq!(local.local_header().file_path().as_ref(), exact);
+    assert_eq!(local.data(), b"data");
+
+    let off_record = records[1].as_ref().unwrap();
+    assert_eq!(off_record.file_path().as_ref(), "caf\u{e9}.txt".as_bytes());
+    assert!(!off_record.flags().is_utf8());
+
+    let dir_record = records[2].as_ref().unwrap();
+    assert_eq!(dir_record.file_path().as_ref(), dir_bytes.as_slice());
+    assert!(dir_record.is_dir());
+    assert!(dir_record.flags().is_utf8());
+    let dir_local = archive.get_entry(dir_record.wayfinder()).unwrap();
+    assert!(dir_local.local_header().flags().is_utf8());
+    assert_eq!(
+        dir_local.local_header().file_path().as_ref(),
+        dir_bytes.as_slice()
+    );
+}
+
+#[test]
+fn dos_datetime_from_raw_preserves_uncapped_words() {
+    // 1970-01-01 00:00:00 as Git packs it: (1970 - 1980) << 9 | 1 << 5 | 1.
+    let raw = DosDateTime::from_raw(0, 0xEC21);
+    assert_eq!(raw.packed_time(), 0);
+    assert_eq!(raw.packed_date(), 0xEC21);
+
+    let mut output = Cursor::new(Vec::new());
+    {
+        let mut archive = ZipArchiveWriter::new(&mut output);
+        let (mut entry, _config) = archive
+            .new_file("epoch.txt")
+            .dos_datetime(raw)
+            .auto_extended_timestamp(false)
+            .start()
+            .unwrap();
+        entry.write_all(b"x").unwrap();
+        entry
+            .finish(DataDescriptorOutput::new(rawzip::crc32(b"x"), 1))
+            .unwrap();
+        archive.finish().unwrap();
+    }
+    let bytes = output.into_inner();
+    // Local header mtime 0, mdate 0xEC21 at offsets 10..14 (bytes 00 00 21 ec).
+    assert_eq!(&bytes[10..12], &[0x00, 0x00]);
+    assert_eq!(&bytes[12..14], &[0x21, 0xEC]);
+
+    let archive = ZipArchive::from_slice(&bytes).unwrap();
+    let record = archive.entries().next().unwrap().unwrap();
+    assert_eq!(record.last_modified_dos(), raw);
+    let local = archive.get_entry(record.wayfinder()).unwrap();
+    assert_eq!(local.local_header().last_modified_dos(), raw);
+
+    // Validation and clamping remain on the checked constructors.
+    assert!(DosDateTime::from_components(1970, 1, 1, 0, 0, 0).is_none());
+    let utc_epoch = UtcDateTime::from_unix(0);
+    assert_eq!(DosDateTime::from(&utc_epoch), DosDateTime::from_raw(0, 0x0021));
+}
+
+/// Writes `total` zero bytes to an entry without materializing them.
+fn write_zeros<W: Write>(entry: &mut W, total: u64) {
+    let zeros = vec![0u8; 1 << 20];
+    let mut remaining = total;
+    while remaining > 0 {
+        let n = remaining.min(zeros.len() as u64) as usize;
+        entry.write_all(&zeros[..n]).unwrap();
+        remaining -= n as u64;
+    }
+}
+
+#[test]
+fn known_entry_at_exact_size_limit_writes_no_zip64_extra() {
+    let name = "limit.bin";
+    let limit = u32::MAX as u64;
+    let mut sink = SparseBuffer::default();
+    {
+        let mut archive = ZipArchiveWriter::new(&mut sink);
+        let (mut entry, _config) = archive
+            .new_file(name)
+            .known_entry(KnownEntry::new(0, limit, limit))
+            .start()
+            .unwrap();
+        write_zeros(&mut entry, limit);
+        entry
+            .finish(DataDescriptorOutput::new(0, limit))
+            .unwrap();
+        archive.finish().unwrap();
+    }
+
+    let sparse = SparseReader {
+        size: sink.size,
+        spans: sink.spans,
+    };
+    let local = sparse.read(0, 30);
+    assert_eq!(flags_u16(&local, 4), 20);
+    assert_eq!(flags_u16(&local, 6) & 0x08, 0);
+    assert_eq!(u32::from_le_bytes(local[14..18].try_into().unwrap()), 0);
+    assert_eq!(u32::from_le_bytes(local[18..22].try_into().unwrap()), u32::MAX);
+    assert_eq!(u32::from_le_bytes(local[22..26].try_into().unwrap()), u32::MAX);
+    assert_eq!(flags_u16(&local, 28), 0, "no local ZIP64 extra at the limit");
+    assert_eq!(sparse.read(30, name.len()), name.as_bytes());
+
+    let cd_offset = 30 + name.len() as u64 + limit;
+    let cd = sparse.read(cd_offset, 46);
+    assert_eq!(flags_u16(&cd, 6), 20);
+    assert_eq!(u32::from_le_bytes(cd[20..24].try_into().unwrap()), u32::MAX);
+    assert_eq!(u32::from_le_bytes(cd[24..28].try_into().unwrap()), u32::MAX);
+    assert_eq!(flags_u16(&cd, 30), 0, "no central ZIP64 extra at the limit");
+    assert_eq!(sparse.read(cd_offset + 46, name.len()), name.as_bytes());
+
+    // The 4 GiB-1 entry pushes the central directory offset past 0xFFFFFFFF,
+    // so the ZIP64 EOCD trailer is present even though no entry is ZIP64.
+    let zip64_eocd_offset = cd_offset + 46 + name.len() as u64;
+    assert_eq!(sparse.size, zip64_eocd_offset + 56 + 20 + 22);
+    let zip64_eocd = sparse.read(zip64_eocd_offset, 56);
+    assert_eq!(
+        u32::from_le_bytes(zip64_eocd[0..4].try_into().unwrap()),
+        0x0606_4b50
+    );
+    assert_eq!(
+        u64::from_le_bytes(zip64_eocd[48..56].try_into().unwrap()),
+        cd_offset
+    );
+    let eocd = sparse.read(sparse.size - 22, 22);
+    assert_eq!(u32::from_le_bytes(eocd[16..20].try_into().unwrap()), u32::MAX);
+
+    let mut buffer = vec![0u8; rawzip::RECOMMENDED_BUFFER_SIZE];
+    let end = sparse.size;
+    let archive = ZipLocator::new()
+        .locate_in_reader(sparse, &mut buffer, end)
+        .map_err(|(_, e)| e)
+        .unwrap();
+    let mut records = archive.entries(&mut buffer);
+    let record = records.next_entry().unwrap().unwrap();
+    let record_path = record.file_path().as_ref().to_vec();
+    let compressed = record.compressed_size_hint();
+    let uncompressed = record.uncompressed_size_hint();
+    let version_needed = record.version_needed();
+    let has_descriptor = record.flags().has_data_descriptor();
+    assert!(records.next_entry().unwrap().is_none());
+    assert_eq!(record_path, name.as_bytes());
+    assert_eq!(compressed, limit);
+    assert_eq!(uncompressed, limit);
+    assert_eq!(version_needed, 20);
+    assert!(!has_descriptor);
+}
+
+#[test]
+fn known_entry_compressible_past_4gib_omits_zip64_eocd() {
+    let data = b"12345";
+    let name = "compressed.bin";
+    let crc = rawzip::crc32(data);
+    let uncompressed = 0x1_0000_0000u64;
+    let mut output = Cursor::new(Vec::new());
+    {
+        let mut archive = ZipArchiveWriter::new(&mut output);
+        let (mut entry, _config) = archive
+            .new_file(name)
+            .known_entry(KnownEntry::new(crc, data.len() as u64, uncompressed))
+            .start()
+            .unwrap();
+        entry.write_all(data).unwrap();
+        entry
+            .finish(DataDescriptorOutput::new(crc, uncompressed))
+            .unwrap();
+        archive.finish().unwrap();
+    }
+    let bytes = output.into_inner();
+
+    // Local header is ZIP64 with both 64-bit sizes.
+    assert_eq!(flags_u16(&bytes, 4), 45);
+    assert_eq!(flags_u16(&bytes, 6) & 0x08, 0);
+    assert_eq!(u32::from_le_bytes(bytes[18..22].try_into().unwrap()), u32::MAX);
+    assert_eq!(u32::from_le_bytes(bytes[22..26].try_into().unwrap()), u32::MAX);
+    let local_extra_len = flags_u16(&bytes, 28) as usize;
+    assert_eq!(local_extra_len, 20);
+    let local_extra = &bytes[30 + name.len()..30 + name.len() + local_extra_len];
+    let mut expected_local = Vec::new();
+    expected_local.extend_from_slice(&1u16.to_le_bytes());
+    expected_local.extend_from_slice(&16u16.to_le_bytes());
+    expected_local.extend_from_slice(&uncompressed.to_le_bytes());
+    expected_local.extend_from_slice(&(data.len() as u64).to_le_bytes());
+    assert_eq!(local_extra, expected_local);
+
+    // Central record: only the uncompressed size is carried.
+    let cd_offset = 30 + name.len() + local_extra_len + data.len();
+    let cd = &bytes[cd_offset..cd_offset + 46];
+    assert_eq!(flags_u16(cd, 6), 45);
+    assert_eq!(u32::from_le_bytes(cd[20..24].try_into().unwrap()), 5);
+    assert_eq!(u32::from_le_bytes(cd[24..28].try_into().unwrap()), u32::MAX);
+    let central_extra_len = flags_u16(cd, 30) as usize;
+    assert_eq!(central_extra_len, 12);
+    let central_extra =
+        &bytes[cd_offset + 46 + name.len()..cd_offset + 46 + name.len() + central_extra_len];
+    let mut expected_central = Vec::new();
+    expected_central.extend_from_slice(&1u16.to_le_bytes());
+    expected_central.extend_from_slice(&8u16.to_le_bytes());
+    expected_central.extend_from_slice(&uncompressed.to_le_bytes());
+    assert_eq!(central_extra, expected_central);
+
+    // No ZIP64 EOCD record or locator: the central directory offset is tiny.
+    let tail = &bytes[cd_offset + 46 + name.len() + central_extra_len..];
+    assert_eq!(tail.len(), 22);
+    assert_eq!(u32::from_le_bytes(tail[0..4].try_into().unwrap()), 0x0605_4b50);
+    assert!(!bytes.windows(4).any(|w| w == 0x0606_4b50u32.to_le_bytes()));
+    assert!(!bytes.windows(4).any(|w| w == 0x0706_4b50u32.to_le_bytes()));
+
+    let archive = ZipArchive::from_slice(&bytes).unwrap();
+    let record = archive.entries().next().unwrap().unwrap();
+    assert_eq!(record.compressed_size_hint(), 5);
+    assert_eq!(record.uncompressed_size_hint(), uncompressed);
+    let local = archive.get_entry(record.wayfinder()).unwrap();
+    assert_eq!(local.data(), data);
+}
+
+#[test]
+fn known_entry_at_exact_offset_limit_omits_offset_zip64_extra() {
+    let name = "at-limit.txt";
+    let data = b"z";
+    let crc = rawzip::crc32(data);
+    let start = u32::MAX as u64;
+    let mut output = Cursor::new(Vec::new());
+    {
+        let mut archive = ZipArchiveWriter::builder()
+            .with_offset(start)
+            .build(&mut output);
+        let (mut entry, _config) = archive
+            .new_file(name)
+            .known_entry(KnownEntry::new(crc, 1, 1))
+            .start()
+            .unwrap();
+        entry.write_all(data).unwrap();
+        entry
+            .finish(DataDescriptorOutput::new(crc, 1))
+            .unwrap();
+        archive.finish().unwrap();
+    }
+    let bytes = output.into_inner();
+
+    // Local header at offset 0xFFFFFFFF exactly stays classic (version 20, no extra).
+    assert_eq!(flags_u16(&bytes, 4), 20);
+    assert_eq!(flags_u16(&bytes, 28), 0);
+
+    let cd_offset = 30 + name.len() + 1;
+    let cd = &bytes[cd_offset..cd_offset + 46];
+    assert_eq!(flags_u16(cd, 6), 20);
+    assert_eq!(flags_u16(cd, 30), 0, "offset at the limit needs no ZIP64 extra");
+    assert_eq!(u32::from_le_bytes(cd[42..46].try_into().unwrap()), u32::MAX);
+
+    // The central directory offset itself is past 0xFFFFFFFF, so the ZIP64
+    // trailer is written.
+    let zip64_eocd_offset = cd_offset + 46 + name.len();
+    assert_eq!(&bytes[zip64_eocd_offset..zip64_eocd_offset + 4], &0x0606_4b50u32.to_le_bytes());
+    let zip64_eocd = &bytes[zip64_eocd_offset..zip64_eocd_offset + 56];
+    assert_eq!(
+        u64::from_le_bytes(zip64_eocd[48..56].try_into().unwrap()),
+        start + cd_offset as u64
+    );
+    let locator = &bytes[zip64_eocd_offset + 56..zip64_eocd_offset + 76];
+    assert_eq!(&locator[0..4], &0x0706_4b50u32.to_le_bytes());
+    assert_eq!(
+        u64::from_le_bytes(locator[8..16].try_into().unwrap()),
+        start + zip64_eocd_offset as u64
+    );
+    let eocd = &bytes[zip64_eocd_offset + 56 + 20..];
+    assert_eq!(eocd.len(), 22);
+    assert_eq!(u32::from_le_bytes(eocd[16..20].try_into().unwrap()), u32::MAX);
+
+    // Read back from a sparse view where the entry sits at offset 0xFFFFFFFF.
+    let sparse = SparseReader {
+        size: start + bytes.len() as u64,
+        spans: vec![(start, bytes)],
+    };
+    let mut buffer = vec![0u8; rawzip::RECOMMENDED_BUFFER_SIZE];
+    let end = sparse.size;
+    let archive = ZipLocator::new()
+        .locate_in_reader(sparse, &mut buffer, end)
+        .map_err(|(_, e)| e)
+        .unwrap();
+    let mut records = archive.entries(&mut buffer);
+    let record = records.next_entry().unwrap().unwrap();
+    assert_eq!(record.local_header_offset(), start);
+    assert_eq!(record.version_needed(), 20);
+    assert_eq!(record.file_path().as_ref(), name.as_bytes());
+}
+
+#[test]
+fn known_entry_mixed_exact_boundary_includes_both_zip64_fields() {
+    // Uncompressed sits exactly at 0xFFFFFFFF, compressed exceeds it. The
+    // emitted ZIP64 extra must include both fields because inclusion stays
+    // at or above 0xFFFFFFFF even though only the compressed size triggered
+    // the extra field.
+    let name = "mixed.bin";
+    let uncompressed = u32::MAX as u64;
+    let compressed = 0x1_0000_0000u64;
+    let mut sink = SparseBuffer::default();
+    {
+        let mut archive = ZipArchiveWriter::new(&mut sink);
+        let (mut entry, _config) = archive
+            .new_file(name)
+            .known_entry(KnownEntry::new(0, compressed, uncompressed))
+            .start()
+            .unwrap();
+        write_zeros(&mut entry, compressed);
+        entry
+            .finish(DataDescriptorOutput::new(0, uncompressed))
+            .unwrap();
+        archive.finish().unwrap();
+    }
+
+    let sparse = SparseReader {
+        size: sink.size,
+        spans: sink.spans,
+    };
+    let local = sparse.read(0, 30);
+    assert_eq!(flags_u16(&local, 4), 45);
+    assert_eq!(u32::from_le_bytes(local[18..22].try_into().unwrap()), u32::MAX);
+    assert_eq!(u32::from_le_bytes(local[22..26].try_into().unwrap()), u32::MAX);
+    let local_extra_len = flags_u16(&local, 28) as usize;
+    assert_eq!(local_extra_len, 20);
+    let local_extra = sparse.read(30 + name.len() as u64, local_extra_len);
+    let mut expected_local = Vec::new();
+    expected_local.extend_from_slice(&1u16.to_le_bytes());
+    expected_local.extend_from_slice(&16u16.to_le_bytes());
+    expected_local.extend_from_slice(&uncompressed.to_le_bytes());
+    expected_local.extend_from_slice(&compressed.to_le_bytes());
+    assert_eq!(local_extra, expected_local);
+
+    let cd_offset = 30 + name.len() as u64 + local_extra_len as u64 + compressed;
+    let cd = sparse.read(cd_offset, 46);
+    assert_eq!(flags_u16(&cd, 6), 45);
+    assert_eq!(u32::from_le_bytes(cd[20..24].try_into().unwrap()), u32::MAX);
+    assert_eq!(u32::from_le_bytes(cd[24..28].try_into().unwrap()), u32::MAX);
+    let central_extra_len = flags_u16(&cd, 30) as usize;
+    assert_eq!(central_extra_len, 20);
+    let central_extra = sparse.read(cd_offset + 46 + name.len() as u64, central_extra_len);
+    assert_eq!(central_extra, expected_local);
+}
+
+#[test]
+fn streaming_entry_at_exact_size_limit_uses_64bit_descriptor() {
+    let name = "stream-limit.bin";
+    let limit = u32::MAX as u64;
+    let mut sink = SparseBuffer::default();
+    {
+        let mut archive = ZipArchiveWriter::new(&mut sink);
+        let (mut entry, config) = archive
+            .new_file(name)
+            .crc32(Crc32Option::Skip)
+            .start()
+            .unwrap();
+        let mut writer = config.wrap(&mut entry);
+        write_zeros(&mut writer, limit);
+        let (_, desc) = writer.finish().unwrap();
+        entry.finish(desc).unwrap();
+        archive.finish().unwrap();
+    }
+
+    let sparse = SparseReader {
+        size: sink.size,
+        spans: sink.spans,
+    };
+    let data_start = 30 + name.len() as u64;
+    let descriptor = sparse.read(data_start + limit, 24);
+    assert_eq!(
+        u32::from_le_bytes(descriptor[0..4].try_into().unwrap()),
+        0x0807_4b50
+    );
+    assert_eq!(u32::from_le_bytes(descriptor[4..8].try_into().unwrap()), 0);
+    assert_eq!(
+        u64::from_le_bytes(descriptor[8..16].try_into().unwrap()),
+        limit
+    );
+    assert_eq!(
+        u64::from_le_bytes(descriptor[16..24].try_into().unwrap()),
+        limit
+    );
+
+    // The central record at exactly the size limit carries no ZIP64 extra.
+    let cd_offset = data_start + limit + 24;
+    let cd = sparse.read(cd_offset, 46);
+    assert_eq!(flags_u16(&cd, 6), 20);
+    assert_eq!(u32::from_le_bytes(cd[20..24].try_into().unwrap()), u32::MAX);
+    assert_eq!(u32::from_le_bytes(cd[24..28].try_into().unwrap()), u32::MAX);
+    assert_eq!(flags_u16(&cd, 30), 0);
+}
+
+#[test]
+fn empty_archive_exact_central_offset_stays_classic() {
+    let start = u32::MAX as u64;
+    let mut output = Cursor::new(Vec::new());
+    let archive = ZipArchiveWriter::builder()
+        .with_offset(start)
+        .build(&mut output);
+    archive.finish().unwrap();
+    let bytes = output.into_inner();
+    assert_eq!(bytes.len(), 22);
+    assert_eq!(
+        u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+        0x0605_4b50
+    );
+    assert_eq!(u32::from_le_bytes(bytes[16..20].try_into().unwrap()), u32::MAX);
+
+    // One past the limit switches to the ZIP64 trailer.
+    let mut output = Cursor::new(Vec::new());
+    let archive = ZipArchiveWriter::builder()
+        .with_offset(start + 1)
+        .build(&mut output);
+    archive.finish().unwrap();
+    let bytes = output.into_inner();
+    assert_eq!(bytes.len(), 56 + 20 + 22);
+    assert_eq!(
+        u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+        0x0606_4b50
     );
 }

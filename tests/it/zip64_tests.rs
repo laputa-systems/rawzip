@@ -46,7 +46,7 @@ fn verify_expected_entries(data: &[u8], expected_count: u64) {
 /// Test ZIP64 threshold behavior with different entry counts
 #[rstest]
 #[case(65534, false)]
-#[case(65535, true)]
+#[case(65535, false)]
 #[case(65536, true)]
 fn test_zip64_threshold_entries(#[case] entry_count: usize, #[case] should_be_zip64: bool) {
     let output = Cursor::new(Vec::new());

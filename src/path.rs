@@ -473,6 +473,9 @@ impl<'a> EntryPath<'a> {
     }
 
     /// Creates an exact, uninterpreted path without utf-8 flag.
+    ///
+    /// Use `ZipFileBuilder::utf8_flag` on the entry builder to set the UTF-8
+    /// flag while keeping these exact bytes.
     #[inline]
     pub fn verbatim<B: Into<Cow<'a, [u8]>>>(path: B) -> Self {
         EntryPath(EntryPathInner::Verbatim(path.into()))
