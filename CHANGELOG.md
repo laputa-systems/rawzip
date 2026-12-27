@@ -1,3 +1,7 @@
+## v0.7.1 - December 27th, 2026
+
+Fix a corrupt central directory after a writer entry failed or was not finished. When `ZipFileBuilder::start` or `ZipDirBuilder::create` returned an error, or when a `ZipEntryWriter` was dropped without `finish`, the names and comments of all subsequent entries were written at the wrong positions. The central directory then disagreed with the local headers, and no error was returned. Each entry now records the start position of its name and comment. Ported from upstream rawzip v0.5.3.
+
 ## v0.7.0 - December 26th, 2026
 
 ZIP64 boundary conditions now follow the specification's "too small to hold" rule and Git's archive output: a field strictly greater than its 32-bit (or 16-bit entry count) limit triggers ZIP64, while a value at the limit stays in the classic record.
