@@ -326,6 +326,18 @@ mod tests {
     }
 
     #[test]
+    fn test_windows_nt_security_descriptor_id() {
+        // APPNOTE 4.6.1 gives the Windows NT security descriptor field the
+        // header ID "SD" (bytes 0x53, 0x44 in little endian).
+        let data = [b'S', b'D', 0x02, 0x00, 0xDE, 0xAD];
+        let mut iter = ExtraFields::new(&data);
+        let (id, body) = iter.next().unwrap();
+        assert_eq!(id, ExtraFieldId::WINDOWS_NT_SECURITY_DESCRIPTOR);
+        assert_eq!(id.as_u16(), 0x4453);
+        assert_eq!(body, &[0xDE, 0xAD]);
+    }
+
+    #[test]
     fn test_unknown_field_id() {
         let data = [0xFF, 0xFF, 0x02, 0x00, 0xDE, 0xAD];
         let mut iter = ExtraFields::new(&data);
