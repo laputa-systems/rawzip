@@ -29,21 +29,14 @@ jobs:
         with:
           tools: kache forge
           lock: .github/tools.lock.json
-      # The Forge release for Linux links its plugin against a musl-hosted
-      # rustc, so install the musl-hosted nightly after setup provides the
-      # musl loader it runs with.
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
-        with:
-          toolchain: nightly-2026-11-09-aarch64-unknown-linux-musl
       - id: forge
         uses: laputa-systems/buildlib/forge-restore@v0.17.0
         with:
           target: native
       - name: lint
-        run: make lint
-        env:
-          CARGO_CMD: forge +nightly-2026-11-09-aarch64-unknown-linux-musl
+        run: .github/forge-run.sh lint
       - uses: laputa-systems/buildlib/forge-save@v0.17.0
         with:
           key: ${{ steps.forge.outputs.key }}
           cache-hit: ${{ steps.forge.outputs.cache-hit }}
+          container: 'true'
