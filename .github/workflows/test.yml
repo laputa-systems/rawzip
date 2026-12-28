@@ -30,9 +30,11 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
+      # The Forge release for Linux links its plugin against a musl-hosted
+      # rustc, so install the musl-hosted nightly to build with Forge.
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
-          toolchain: nightly-2026-11-09
+          toolchain: nightly-2026-11-09-aarch64-unknown-linux-musl
       - uses: laputa-systems/buildlib/setup@v0.17.0
         with:
           tools: kache forge
@@ -43,7 +45,7 @@ jobs:
           target: native
       - run: make test
         env:
-          CARGO_CMD: forge
+          CARGO_CMD: forge +nightly-2026-11-09-aarch64-unknown-linux-musl
       - uses: laputa-systems/buildlib/forge-save@v0.17.0
         with:
           key: ${{ steps.forge.outputs.key }}
