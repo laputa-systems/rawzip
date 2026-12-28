@@ -21,16 +21,24 @@ pub trait ReaderAt {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize>;
 
     /// Sibling to [`read_exact`](std::io::Read::read_exact), but at an offset
+    ///
+    /// The default implementation calls [`read_at`](ReaderAt::read_at) again
+    /// when it returns an [`Interrupted`](std::io::ErrorKind::Interrupted)
+    /// error, as `read_exact` does.
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
         let mut read = 0;
         while read < buf.len() {
-            let latest = self.read_at(&mut buf[read..], offset + (read as u64))?;
-            if latest == 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "failed to fill whole buffer",
-                ));
-            }
+            let latest = match self.read_at(&mut buf[read..], offset + (read as u64)) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "failed to fill whole buffer",
+                    ));
+                }
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
             read += latest;
         }
         Ok(())
@@ -59,11 +67,12 @@ impl<T: ReaderAt> ReaderAtExt for T {
         size = size.min(buffer.len());
         let mut pos = 0;
         while pos < size {
-            let read = self.read_at(&mut buffer[pos..], offset + pos as u64)?;
-            if read == 0 {
-                return Ok(pos);
+            match self.read_at(&mut buffer[pos..], offset + pos as u64) {
+                Ok(0) => return Ok(pos),
+                Ok(read) => pos += read,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
             }
-            pos += read;
         }
         Ok(pos)
     }
@@ -164,6 +173,17 @@ where
         lock.seek(std::io::SeekFrom::Start(original_position))?;
         result
     }
+
+    /// Lock the mutex one time for the full read. The default loop locks and
+    /// seeks again for each short read.
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        let mut lock = self.0.lock().unwrap();
+        let original_position = lock.stream_position()?;
+        lock.seek(std::io::SeekFrom::Start(offset))?;
+        let result = lock.read_exact(buf);
+        lock.seek(std::io::SeekFrom::Start(original_position))?;
+        result
+    }
 }
 
 impl<R> std::io::Read for MutexReader<R>
@@ -189,12 +209,22 @@ impl<T: ReaderAt + ?Sized> ReaderAt for &'_ T {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
         (*self).read_at(buf, offset)
     }
+
+    #[inline]
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        (*self).read_exact_at(buf, offset)
+    }
 }
 
 impl<T: ReaderAt + ?Sized> ReaderAt for &'_ mut T {
     #[inline]
     fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
         (**self).read_at(buf, offset)
+    }
+
+    #[inline]
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        (**self).read_exact_at(buf, offset)
     }
 }
 
@@ -241,6 +271,11 @@ impl<T: ReaderAt + ?Sized> ReaderAt for Arc<T> {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
         (**self).read_at(buf, offset)
     }
+
+    #[inline]
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        (**self).read_exact_at(buf, offset)
+    }
 }
 
 impl<T: ReaderAt + ?Sized> ReaderAt for Rc<T> {
@@ -248,12 +283,22 @@ impl<T: ReaderAt + ?Sized> ReaderAt for Rc<T> {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
         (**self).read_at(buf, offset)
     }
+
+    #[inline]
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        (**self).read_exact_at(buf, offset)
+    }
 }
 
 impl<T: ReaderAt + ?Sized> ReaderAt for Box<T> {
     #[inline]
     fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
         (**self).read_at(buf, offset)
+    }
+
+    #[inline]
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        (**self).read_exact_at(buf, offset)
     }
 }
 
@@ -596,6 +641,126 @@ mod tests {
         let mut reader = RangeReader::new(VirtualZeros { len }, 0..len);
         let mut buf = [0u8; 16];
         assert_eq!(reader.read(&mut buf).unwrap(), 16);
+    }
+
+    /// A reader that returns an `Interrupted` error on each other call.
+    struct Interrupting {
+        data: &'static [u8],
+        calls: std::cell::Cell<usize>,
+    }
+
+    impl Interrupting {
+        fn new(data: &'static [u8]) -> Self {
+            Self {
+                data,
+                calls: std::cell::Cell::new(0),
+            }
+        }
+    }
+
+    impl ReaderAt for Interrupting {
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+            let calls = self.calls.get();
+            self.calls.set(calls + 1);
+            if calls % 2 == 0 {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+
+            // Return one byte at most, to make the caller loop.
+            let len = buf.len().min(1);
+            self.data.read_at(&mut buf[..len], offset)
+        }
+    }
+
+    #[test]
+    fn test_read_exact_at_retries_interrupted() {
+        let reader = Interrupting::new(b"Hello");
+        let mut buf = [0u8; 5];
+        reader.read_exact_at(&mut buf, 0).unwrap();
+        assert_eq!(&buf, b"Hello");
+    }
+
+    #[test]
+    fn test_read_at_least_at_retries_interrupted() {
+        let reader = Interrupting::new(b"Hello");
+        let mut buf = [0u8; 5];
+        assert_eq!(reader.read_at_least_at(&mut buf, 5, 0).unwrap(), 5);
+        assert_eq!(&buf, b"Hello");
+    }
+
+    /// A reader whose `read_exact_at` override fills the buffer with a
+    /// marker byte, so a test can see if a wrapper called the override.
+    struct ExactOverride;
+
+    impl ReaderAt for ExactOverride {
+        fn read_at(&self, buf: &mut [u8], _offset: u64) -> std::io::Result<usize> {
+            buf.fill(0);
+            Ok(buf.len())
+        }
+
+        fn read_exact_at(&self, buf: &mut [u8], _offset: u64) -> std::io::Result<()> {
+            buf.fill(0xab);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_wrappers_forward_read_exact_at() {
+        fn check<R: ReaderAt>(reader: R) {
+            let mut buf = [0u8; 4];
+            reader.read_exact_at(&mut buf, 0).unwrap();
+            assert_eq!(buf, [0xab; 4]);
+        }
+
+        check(&ExactOverride);
+        check(&mut ExactOverride);
+        check(Arc::new(ExactOverride));
+        check(Rc::new(ExactOverride));
+        check(Box::new(ExactOverride));
+        check(Box::new(ExactOverride) as Box<dyn ReaderAt>);
+    }
+
+    /// A stream that returns one byte for each read and counts the seeks.
+    struct ShortReads {
+        inner: Cursor<&'static [u8]>,
+        seeks: usize,
+    }
+
+    impl std::io::Read for ShortReads {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let len = buf.len().min(1);
+            self.inner.read(&mut buf[..len])
+        }
+    }
+
+    impl std::io::Seek for ShortReads {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.seeks += 1;
+            self.inner.seek(pos)
+        }
+    }
+
+    #[test]
+    fn test_mutex_reader_read_exact_at_seeks_once() {
+        let mut inner = Cursor::new(TEST_DATA);
+        inner.set_position(3);
+        let reader = MutexReader::new(ShortReads { inner, seeks: 0 });
+
+        let mut buf = [0u8; 5];
+        reader.read_exact_at(&mut buf, 7).unwrap();
+        assert_eq!(&buf, b"World");
+
+        let mut buf = [0u8; 5];
+        let err = reader
+            .read_exact_at(&mut buf, TEST_DATA.len() as u64 - 2)
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        // Each call does stream_position, a seek to the offset, and a seek
+        // back to the original position.
+        let inner = reader.into_inner();
+        assert_eq!(inner.seeks, 6);
+        assert_eq!(inner.inner.position(), 3);
     }
 
     #[test]

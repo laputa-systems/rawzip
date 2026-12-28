@@ -1,3 +1,12 @@
+## v0.7.2 - December 28th, 2026
+
+Port upstream rawzip v0.5.3 reader fixes:
+
+- `ExtraFieldId::WINDOWS_NT_SECURITY_DESCRIPTOR` was `0x4653` instead of `0x4453` ("SD", APPNOTE 4.6.1).
+- The default `ReaderAt::read_exact_at` and internal read loops retry `Interrupted` errors.
+- `ReaderAt` impls for `&T`, `&mut T`, `Arc<T>`, `Rc<T>`, and `Box<T>` forward `read_exact_at`; `MutexReader` implements it with one lock and one pair of seeks per read; the locator's `Marker` forwards it.
+- The locator's comment probe reads from the inner reader so it does not set the mark and force a re-read of the zip64 locator currently in the scan buffer.
+
 ## v0.7.1 - December 27th, 2026
 
 Fix a corrupt central directory after a writer entry failed or was not finished. When `ZipFileBuilder::start` or `ZipDirBuilder::create` returned an error, or when a `ZipEntryWriter` was dropped without `finish`, the names and comments of all subsequent entries were written at the wrong positions. The central directory then disagreed with the local headers, and no error was returned. Each entry now records the start position of its name and comment. Ported from upstream rawzip v0.5.3.
