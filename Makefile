@@ -1,10 +1,13 @@
 .PHONY: lint test
 
+# CI sets CARGO_CMD=forge so builds run on the Forge backend.
+CARGO_CMD ?= cargo
+
 lint:
-	CARGO_BUILD_WARNINGS=deny cargo check --all-targets --all-features
+	CARGO_BUILD_WARNINGS=deny $(CARGO_CMD) check --all-targets --all-features
 
 test:
-	cargo test --all-features
+	$(CARGO_CMD) test --all-features
 
 .PHONY: clean
 clean:
