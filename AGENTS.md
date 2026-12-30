@@ -24,6 +24,7 @@ Low-level Zip reader and writer. No runtime dependencies. `forbid(unsafe_code)`.
 - `docs/02-performance.md` is `crate::guide::performance`.
 - `docs/03-validation.md` is `crate::guide::validation`.
 - `docs/04-encryption.md` is `crate::guide::encryption`.
+- `docs/status.md` is the release and handoff record: current `master`, shipped tags, and how to resume.
 - Open work goes in `work/tickets/` as `RAWZ-N` typed tickets. None is open. `docs/rfc/RAWZ-1-colon-normalization.md` is the implemented design for colon normalization.
 
 `README.md` is generated from the crate-level docs in `src/lib.rs`.
